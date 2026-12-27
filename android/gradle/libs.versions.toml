@@ -1,0 +1,23 @@
+[versions]
+agp = "9.5.3"
+appcompat = "1.8.0"
+coreKtx = "1.19.1"
+gradle = "9.5.2"
+kotlinxCoroutinesAndroid = "1.11.0"
+leanback = "1.2.0"
+lifecycleRuntimeKtx = "2.11.1"
+material = "1.14.0"
+webkit = "1.18.0"
+
+[libraries]
+androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
+androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+androidx-leanback = { group = "androidx.leanback", name = "leanback", version.ref = "leanback" }
+androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycleRuntimeKtx" }
+androidx-webkit = { group = "androidx.webkit", name = "webkit", version.ref = "webkit" }
+gradle = { group = "com.android.tools.build", name = "gradle", version.ref = "gradle" }
+kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "kotlinxCoroutinesAndroid" }
+material = { group = "com.google.android.material", name = "material", version.ref = "material" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }

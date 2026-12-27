@@ -13,7 +13,6 @@
     <string name="watch_now">▶ مشاهدة الآن (OK)</string>
     <string name="latest_category_title">⭐ أحدث الفيديوهات المضافة</string>
     <string name="latest_category_desc">أحدث المقاطع المضافة خصيصاً لأطفالنا الأعزاء.</string>
-     original_category_title
     <string name="random_category_title">🎲 مقاطع متنوعة ومقترحة</string>
     <string name="random_category_desc">مجموعة منوعة ومسلية من الفيديوهات المقترحة.</string>
     <string name="hide_video">❌ إخفاء</string>
@@ -34,4 +33,30 @@
     <string name="up_next_header">📺 الفيديو التالي في القائمة الآمنة</string>
     <string name="up_next_countdown">يبدأ تلقائياً خلال %d ثوانٍ...</string>
     <string name="play_now">▶ تشغيل الآن (OK)</string>
+    <string name="go_back">⬅ رجوع</string>
+    <string name="video_player_meta">%1$s • (%2$d/%3$d)</string>
+    <string name="about_title">ℹ️ حول تطبيق GreenKid TV</string>
+    <string name="about_button">ℹ️ حول التطبيق</string>
+    <string name="about_content">تطبيق GreenKid TV هو مشغل فيديوهات آمن ومخصص للأطفال على شاشات التلفزيون والأجهزة الذكية.\n\n• طريقة الاستخدام: تصفح الأقسام واختر أي فيديو لبدء المشاهدة الآمنة. استخدم أزرار الريموت أو التحكم لعرض، إيقاف، تقديم، أو الانتقال بين الفيديوهات.\n\n• طريقة إخفاء الفيديوهات: اضغط على زر (❌ إخفاء) في بطاقة الفيديو (أو اضغط مع الاستمرار على زر OK/Enter في البطاقة)، حل مسألة التحقق الأبوي وسيتم إخفاء الفيديو مباشرة. يمكنك إظهار الفيديوهات المخفية في أي وقت عبر إعدادات الرقابة الأبوية 🔒.\n\n• طلب إضافة فيديوهات / التواصل:\nهل ترغب في اقتراح أو إضافة فيديوهات أو قنوات تعليمية جديدة؟ تواصل مع المطور عبر البريد الإلكتروني:\nmah.ismaail@gmail.com</string>
+    <string name="email_intent_chooser">إرسال بريد إلكتروني...</string>
+    <string name="video_quality">⚙️ الجودة</string>
+    <string name="quality_dialog_title">اختر جودة الفيديو</string>
+    <string name="quality_auto">تلقائي</string>
+    <string name="timer_setting_title">⏳ حد وقت المشاهدة</string>
+    <string name="timer_status_unlimited">الحالة: غير محدد (مفتوح)</string>
+    <string name="timer_status_active">الحالة: متبقي %d دقيقة</string>
+    <string name="timer_status_time_up">الحالة: انتهى الوقت!</string>
+    <string name="timer_option_off">إيقاف الحد (مفتوح)</string>
+    <string name="timer_option_15">15 دقيقة</string>
+    <string name="timer_option_30">30 دقيقة</string>
+    <string name="timer_option_45">45 دقيقة</string>
+    <string name="timer_option_60">60 دقيقة (ساعة كاملة)</string>
+    <string name="time_up_title">⏳ انتهى وقت المشاهدة!</string>
+    <string name="time_up_msg">تم الوصول للحد اليومي المسموح به للمشاهدة. يرجى طلب الإذن من الوالدين لتمديد الوقت أو فتح القفل.</string>
+    <string name="parental_settings_title">🔒 إعدادات الرقابة الأبوية والوقت</string>
+    <string name="parental_option_timer">⏳ تحديد وقت المشاهدة للأطفال</string>
+    <string name="parental_option_hidden">👁️ إدارة الفيديوهات المخفية</string>
+    <string name="main_timer_remaining">⏳ متبقي %d دقيقة</string>
+    <string name="main_timer_unlimited">⏳ وقت مفتوح</string>
+    <string name="main_timer_expired">⏳ انتهى الوقت!</string>
 </resources>

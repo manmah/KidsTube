@@ -49,23 +49,23 @@ class FeedRepository(private val context: Context) {
         val targetUrl = normalizeGitHubUrl(ParentalControlManager.DEFAULT_FEED_URL)
 
         var jsonString: String? = null
-        var isFromNetwork = false
 
         if (forceNetwork) {
+            var connection: HttpURLConnection? = null
             try {
                 Log.d(TAG, "Fetching feed from GitHub: $targetUrl")
-                val connection = URL(targetUrl).openConnection() as HttpURLConnection
-                connection.connectTimeout = 6000
-                connection.readTimeout = 8000
-                connection.requestMethod = "GET"
-                connection.setRequestProperty("User-Agent", "GreenKidTV-Android/2.0")
-                connection.setRequestProperty("Accept", "application/json")
+                connection = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", "GreenKidTV-Android/2.0")
+                    setRequestProperty("Accept", "application/json")
+                }
 
                 if (connection.responseCode in 200..299) {
-                    val reader = BufferedReader(InputStreamReader(connection.inputStream, "UTF-8"))
-                    jsonString = reader.readText()
-                    reader.close()
-                    isFromNetwork = true
+                    jsonString = BufferedReader(InputStreamReader(connection.inputStream, "UTF-8")).use {
+                        it.readText()
+                    }
 
                     // Persist to local storage for offline resilience
                     try {
@@ -77,6 +77,10 @@ class FeedRepository(private val context: Context) {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Network fetch failed, attempting cache fallback", e)
+            } finally {
+                try {
+                    connection?.disconnect()
+                } catch (_: Exception) {}
             }
         }
 
@@ -96,10 +100,9 @@ class FeedRepository(private val context: Context) {
         // Fallback 2: Bundled APK assets (sample-tv-feed.json)
         if (jsonString.isNullOrBlank()) {
             try {
-                val assetStream = context.assets.open("sample-tv-feed.json")
-                val reader = BufferedReader(InputStreamReader(assetStream, "UTF-8"))
-                jsonString = reader.readText()
-                reader.close()
+                jsonString = context.assets.open("sample-tv-feed.json").use { assetStream ->
+                    BufferedReader(InputStreamReader(assetStream, "UTF-8")).use { it.readText() }
+                }
                 Log.d(TAG, "Loaded feed from bundled APK assets (sample-tv-feed.json)")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to read bundled assets feed", e)
@@ -111,7 +114,7 @@ class FeedRepository(private val context: Context) {
         }
 
         try {
-            val feed = parseFeedJson(jsonString!!)
+            val feed = parseFeedJson(jsonString)
             Result.success(feed)
         } catch (e: Exception) {
             Log.e(TAG, "Error parsing feed JSON", e)
@@ -133,10 +136,9 @@ class FeedRepository(private val context: Context) {
 
         if (jsonString.isNullOrBlank()) {
             try {
-                val assetStream = context.assets.open("sample-tv-feed.json")
-                val reader = BufferedReader(InputStreamReader(assetStream, "UTF-8"))
-                jsonString = reader.readText()
-                reader.close()
+                jsonString = context.assets.open("sample-tv-feed.json").use { assetStream ->
+                    BufferedReader(InputStreamReader(assetStream, "UTF-8")).use { it.readText() }
+                }
             } catch (e: Exception) {}
         }
 
@@ -145,7 +147,7 @@ class FeedRepository(private val context: Context) {
         }
 
         try {
-            val root = JSONObject(jsonString!!)
+            val root = JSONObject(jsonString)
             val categoriesArray = root.optJSONArray("categories") ?: JSONArray()
             val categoriesList = mutableListOf<CategorySection>()
 

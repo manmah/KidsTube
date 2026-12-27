@@ -1,9 +1,15 @@
 package com.greenkidtv.app
 
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.LruCache
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -22,6 +28,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.graphics.drawable.DrawableCompat
 import androidx.core.graphics.toColorInt
+import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -33,8 +40,15 @@ import com.greenkidtv.app.model.TvFeed
 import com.greenkidtv.app.model.VideoItem
 import com.greenkidtv.app.player.PlayerActivity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.random.Random
 
@@ -44,20 +58,36 @@ class MainActivity : AppCompatActivity() {
     private lateinit var parentalManager: ParentalControlManager
 
     private var currentFeed: TvFeed? = null
-    private var highlightedVideo: VideoItem? = null
-    private var highlightedCategoryVideos: List<VideoItem> = emptyList()
 
     private lateinit var rootScroll: ScrollView
     private lateinit var loadingBar: ProgressBar
-    private lateinit var heroLayout: LinearLayout
-    private lateinit var heroTitle: TextView
-    private lateinit var heroChannel: TextView
-    private lateinit var heroDescription: TextView
-    private lateinit var heroWatchButton: Button
     private lateinit var btnLanguage: Button
     private lateinit var btnRefresh: Button
+    private lateinit var btnAbout: Button
+    private lateinit var tvTimerDisplay: TextView
     private lateinit var btnParental: Button
     private lateinit var categoriesContainer: LinearLayout
+
+    private val thumbnailCache = object : LruCache<String, Bitmap>(
+        (Runtime.getRuntime().maxMemory() / 8L).coerceIn(4L * 1024 * 1024, 12L * 1024 * 1024).toInt()
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+    private val thumbnailSemaphore = Semaphore(3)
+    private val thumbnailJob = SupervisorJob()
+    private val thumbnailScope = CoroutineScope(Dispatchers.IO + thumbnailJob)
+    private val pendingThumbnailViews = mutableListOf<Pair<ImageView, String>>()
+    private val requestedThumbnailUrls = mutableSetOf<String>()
+    private val scrollCheckRunnable = Runnable { loadVisibleThumbnails() }
+    private var focusFirstCardAfterRender = true
+
+    private val timerUpdateHandler = Handler(Looper.getMainLooper())
+    private val timerUpdateRunnable = object : Runnable {
+        override fun run() {
+            updateTimerDisplay()
+            timerUpdateHandler.postDelayed(this, 10000)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         repository = FeedRepository(this)
@@ -78,9 +108,30 @@ class MainActivity : AppCompatActivity() {
         loadFeed(forceNetwork = true)
     }
 
+    override fun onResume() {
+        super.onResume()
+        updateTimerDisplay()
+        timerUpdateHandler.post(timerUpdateRunnable)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        timerUpdateHandler.removeCallbacks(timerUpdateRunnable)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        timerUpdateHandler.removeCallbacks(timerUpdateRunnable)
+        timerUpdateHandler.removeCallbacks(scrollCheckRunnable)
+        thumbnailJob.cancel()
+        pendingThumbnailViews.clear()
+        requestedThumbnailUrls.clear()
+        thumbnailCache.evictAll()
+    }
+
     private fun applyLocale() {
         val lang = parentalManager.getLanguage()
-        val locale = java.util.Locale(lang)
+        val locale = java.util.Locale.forLanguageTag(lang)
         java.util.Locale.setDefault(locale)
         val config = resources.configuration
         config.setLocale(locale)
@@ -121,7 +172,7 @@ class MainActivity : AppCompatActivity() {
             text = getString(R.string.lang_switch)
             textSize = 12f
             setTextColor(Color.WHITE)
-            background = createFocusableButtonDrawable("#1E293B", "#3B82F6")
+            background = createFocusableButtonDrawable("#3B82F6")
             setOnClickListener {
                 val newLang = if (parentalManager.isArabic()) "en" else "ar"
                 parentalManager.setLanguage(newLang)
@@ -141,8 +192,14 @@ class MainActivity : AppCompatActivity() {
             text = getString(R.string.feed_refresh)
             textSize = 12f
             setTextColor(Color.WHITE)
-            background = createFocusableButtonDrawable("#1E293B", "#10B981")
-            setOnClickListener { loadFeed(forceNetwork = true) }
+            background = createFocusableButtonDrawable("#10B981")
+            setOnClickListener {
+                if (currentFeed != null) {
+                    renderFeed(currentFeed)
+                } else {
+                    loadFeed(forceNetwork = false)
+                }
+            }
         }
         val refreshParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -153,11 +210,48 @@ class MainActivity : AppCompatActivity() {
         btnRefresh.layoutParams = refreshParams
         navBar.addView(btnRefresh)
 
+        btnAbout = Button(this).apply {
+            text = getString(R.string.about_button)
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            background = createFocusableButtonDrawable("#3B82F6")
+            setOnClickListener { showAboutDialog() }
+        }
+        val aboutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            setMargins(0, 0, 12, 0)
+        }
+        btnAbout.layoutParams = aboutParams
+        navBar.addView(btnAbout)
+
+        // Timer Remaining Display Badge
+        tvTimerDisplay = TextView(this).apply {
+            textSize = 12f
+            setTextColor("#FBBF24".toColorInt())
+            setTypeface(null, Typeface.BOLD)
+            setPadding(20, 12, 20, 12)
+            background = createFocusableButtonDrawable("#1E293B")
+            isFocusable = true
+            isFocusableInTouchMode = true
+            isClickable = true
+            setOnClickListener { showParentalGateDialog() }
+        }
+        val timerParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            setMargins(0, 0, 12, 0)
+        }
+        tvTimerDisplay.layoutParams = timerParams
+        navBar.addView(tvTimerDisplay)
+
         btnParental = Button(this).apply {
             text = getString(R.string.parental_control)
             textSize = 12f
             setTextColor(Color.WHITE)
-            background = createFocusableButtonDrawable("#1E293B", "#10B981")
+            background = createFocusableButtonDrawable("#10B981")
             setOnClickListener { showParentalGateDialog() }
         }
         navBar.addView(btnParental)
@@ -178,20 +272,19 @@ class MainActivity : AppCompatActivity() {
                 0,
                 1f
             )
+            setOnScrollChangeListener { _, _, _, _, _ ->
+                scheduleVisibleThumbnailCheck()
+            }
         }
 
         val scrollContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
 
-        // Hero Spotlight Header
-        heroLayout = createHeroSpotlight()
-        scrollContent.addView(heroLayout)
-
         // Category Rows Container
         categoriesContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 20, 0, 40)
+            setPadding(0, 10, 0, 40)
         }
         scrollContent.addView(categoriesContainer)
 
@@ -199,92 +292,74 @@ class MainActivity : AppCompatActivity() {
         rootLayout.addView(rootScroll)
 
         setContentView(rootLayout)
+        updateTimerDisplay()
     }
 
-    private fun createHeroSpotlight(): LinearLayout {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = createRoundedDrawable("#111827", "#1E293B")
-            setPadding(32, 28, 32, 28)
-
-            val badge = TextView(context).apply {
-                text = getString(R.string.featured_badge)
-                textSize = 12f
-                setTextColor("#34D399".toColorInt())
-                setTypeface(null, Typeface.BOLD)
-            }
-            addView(badge)
-
-            heroTitle = TextView(context).apply {
-                text = getString(R.string.hero_default_title)
-                textSize = 24f
-                setTextColor(Color.WHITE)
-                setTypeface(null, Typeface.BOLD)
-                setPadding(0, 8, 0, 4)
-            }
-            addView(heroTitle)
-
-            heroChannel = TextView(context).apply {
-                text = getString(R.string.hero_default_channel)
-                textSize = 14f
-                setTextColor("#94A3B8".toColorInt())
-                setPadding(0, 0, 0, 8)
-            }
-            addView(heroChannel)
-
-            heroDescription = TextView(context).apply {
-                text = getString(R.string.hero_default_desc)
-                textSize = 13f
-                setTextColor("#CBD5E1".toColorInt())
-                maxLines = 2
-                setPadding(0, 0, 0, 16)
-            }
-            addView(heroDescription)
-
-            heroWatchButton = Button(context).apply {
-                text = getString(R.string.watch_now)
-                textSize = 14f
-                setTextColor(Color.WHITE)
-                setTypeface(null, Typeface.BOLD)
-                setPadding(32, 16, 32, 16)
-                background = createFocusableButtonDrawable("#059669", "#10B981")
-                setOnClickListener {
-                    highlightedVideo?.let { vid ->
-                        val targetList = highlightedCategoryVideos.ifEmpty { listOf(vid) }
-                        val index = targetList.indexOfFirst { it.id == vid.id }.coerceAtLeast(0)
-                        PlayerActivity.launch(this@MainActivity, targetList, index)
-                    }
-                }
-            }
-            val btnParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            heroWatchButton.layoutParams = btnParams
-            addView(heroWatchButton)
+    private fun updateTimerDisplay() {
+        if (!::tvTimerDisplay.isInitialized) return
+        val limitMins = parentalManager.getWatchTimeLimitMins()
+        if (limitMins <= 0) {
+            tvTimerDisplay.text = getString(R.string.main_timer_unlimited)
+            tvTimerDisplay.setTextColor("#34D399".toColorInt())
+        } else if (parentalManager.isTimeUp()) {
+            tvTimerDisplay.text = getString(R.string.main_timer_expired)
+            tvTimerDisplay.setTextColor("#EF4444".toColorInt())
+        } else {
+            val remainingMillis = parentalManager.getRemainingTimeMillis()
+            val remainingMins = ((remainingMillis + 59999) / (1000 * 60)).toInt()
+            tvTimerDisplay.text = getString(R.string.main_timer_remaining, remainingMins)
+            tvTimerDisplay.setTextColor("#FBBF24".toColorInt())
         }
     }
 
     private fun loadFeed(forceNetwork: Boolean) {
-        loadingBar.visibility = View.VISIBLE
-        lifecycleScope.launch {
-            val result = repository.getFeed(forceNetwork = forceNetwork)
-            loadingBar.visibility = View.GONE
+        if (isFinishing || isDestroyed) return
+        try {
+            loadingBar.visibility = View.VISIBLE
+        } catch (_: Exception) {}
 
-            if (result.isSuccess) {
-                val feed = result.getOrNull()
-                currentFeed = feed
-                renderFeed(feed)
-            } else {
-                Toast.makeText(this@MainActivity, getString(R.string.toast_network_error), Toast.LENGTH_SHORT).show()
-                val fallback = repository.getFeed(forceNetwork = false).getOrNull()
-                renderFeed(fallback)
+        lifecycleScope.launch {
+            try {
+                val result = repository.getFeed(forceNetwork = forceNetwork)
+                if (isFinishing || isDestroyed) return@launch
+
+                try {
+                    loadingBar.visibility = View.GONE
+                } catch (_: Exception) {}
+
+                if (result.isSuccess) {
+                    val feed = result.getOrNull()
+                    currentFeed = feed
+                    renderFeed(feed)
+                } else {
+                    Toast.makeText(this@MainActivity, getString(R.string.toast_network_error), Toast.LENGTH_SHORT).show()
+                    val fallback = repository.getFeed(forceNetwork = false).getOrNull()
+                    renderFeed(fallback)
+                }
+            } catch (_: Exception) {
+                if (!isFinishing && !isDestroyed) {
+                    try {
+                        loadingBar.visibility = View.GONE
+                    } catch (_: Exception) {}
+                    Toast.makeText(this@MainActivity, getString(R.string.toast_network_error), Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
 
     private fun renderFeed(feed: TvFeed?) {
+        if (isFinishing || isDestroyed) return
         if (feed == null || feed.categories.isEmpty()) return
+
+        try {
+            currentFocus?.clearFocus()
+        } catch (_: Exception) {}
+
+        // Cancel any in-flight thumbnail downloads from the previous render
+        thumbnailJob.cancelChildren()
+        pendingThumbnailViews.clear()
+        requestedThumbnailUrls.clear()
+        timerUpdateHandler.removeCallbacks(scrollCheckRunnable)
 
         categoriesContainer.removeAllViews()
 
@@ -295,16 +370,7 @@ class MainActivity : AppCompatActivity() {
         }
         val distinctVideos = allVideos.distinctBy { it.youtubeId }
 
-        // 1. First Row: Latest / Recently Added Videos
-        val latestVideos = distinctVideos.take(12)
-        val latestCategory = CategorySection(
-            id = "latest-added",
-            title = getString(R.string.latest_category_title),
-            description = getString(R.string.latest_category_desc),
-            videos = latestVideos
-        )
-
-        // 2. Second Row: Random Mix of Videos (shuffled each time the app opens)
+        // 1. First Row: Random Mix of Videos (shuffled each time the app opens)
         val randomVideos = distinctVideos.shuffled(Random(System.currentTimeMillis())).take(12)
         val randomCategory = CategorySection(
             id = "random-mix",
@@ -314,15 +380,8 @@ class MainActivity : AppCompatActivity() {
         )
 
         val displayCategories = mutableListOf<CategorySection>()
-        if (latestVideos.isNotEmpty()) displayCategories.add(latestCategory)
         if (randomVideos.isNotEmpty()) displayCategories.add(randomCategory)
         displayCategories.addAll(feed.categories)
-
-        // Default hero spotlight to first video of latest category
-        val firstVideo = latestVideos.firstOrNull() ?: feed.categories.firstOrNull()?.videos?.firstOrNull()
-        if (firstVideo != null) {
-            updateSpotlight(firstVideo, latestVideos.ifEmpty { feed.categories.first().videos })
-        }
 
         // Build Category Rails
         for ((_, title, description, videos) in displayCategories) {
@@ -358,6 +417,9 @@ class MainActivity : AppCompatActivity() {
             val horizontalScroll = HorizontalScrollView(this).apply {
                 isHorizontalScrollBarEnabled = false
                 isFillViewport = true
+                setOnScrollChangeListener { _, _, _, _, _ ->
+                    scheduleVisibleThumbnailCheck()
+                }
             }
 
             val rowLayout = LinearLayout(this).apply {
@@ -373,6 +435,29 @@ class MainActivity : AppCompatActivity() {
             horizontalScroll.addView(rowLayout)
             categoriesContainer.addView(horizontalScroll)
         }
+
+        // Load thumbnails for visible cards after layout completes, and restore focus on TV
+        categoriesContainer.post {
+            if (isFinishing || isDestroyed) return@post
+            loadVisibleThumbnails()
+            if (focusFirstCardAfterRender && !categoriesContainer.isInTouchMode && currentFocus == null) {
+                focusFirstCardAfterRender = false
+                findFirstCard()?.requestFocus()
+            }
+        }
+    }
+
+    private fun findFirstCard(): View? {
+        for (i in 0 until categoriesContainer.childCount) {
+            val child = categoriesContainer.getChildAt(i)
+            if (child is HorizontalScrollView && child.childCount > 0) {
+                val row = child.getChildAt(0) as? ViewGroup
+                if (row != null && row.childCount > 0) {
+                    return row.getChildAt(0)
+                }
+            }
+        }
+        return null
     }
 
     private fun createVideoCard(video: VideoItem, categoryList: List<VideoItem>, index: Int): LinearLayout {
@@ -396,7 +481,7 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 200
             )
-            background = createRoundedDrawable("#1E293B", "#334155")
+            background = createRoundedDrawable()
         }
 
         val thumbnailView = ImageView(this).apply {
@@ -408,19 +493,28 @@ class MainActivity : AppCompatActivity() {
         }
         frameLayout.addView(thumbnailView)
 
-        // Async load thumbnail image
-        loadThumbnailAsync(thumbnailView, video.getResolvedThumbnail())
+        // Register thumbnail for lazy loading when visible or focused
+        val thumbnailUrl = video.getResolvedThumbnail()
+        thumbnailView.tag = thumbnailUrl
+        val cachedThumb = thumbnailCache.get(thumbnailUrl)
+        if (cachedThumb != null) {
+            thumbnailView.setImageBitmap(cachedThumb)
+        } else {
+            pendingThumbnailViews.add(thumbnailView to thumbnailUrl)
+        }
 
         // Hide / Lock button on card
         val hideButton = TextView(this).apply {
             text = getString(R.string.hide_video)
-            textSize = 11f
+            textSize = 12f
             setTextColor(Color.WHITE)
             setBackgroundColor("#CCEF4444".toColorInt()) // Red badge
-            setPadding(12, 6, 12, 6)
+            setPadding(20, 10, 20, 10)
             isClickable = true
-            isFocusable = false
-            setOnClickListener {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setOnClickListener { v ->
+                v.isPressed = false
                 showParentalGateForHiding(video)
             }
         }
@@ -459,7 +553,8 @@ class MainActivity : AppCompatActivity() {
                 card.scaleX = 1.05f
                 card.scaleY = 1.05f
                 card.elevation = 12f
-                updateSpotlight(video, categoryList)
+                loadThumbnailAsync(thumbnailView, thumbnailUrl)
+                scheduleVisibleThumbnailCheck()
             } else {
                 card.scaleX = 1.0f
                 card.scaleY = 1.0f
@@ -469,37 +564,158 @@ class MainActivity : AppCompatActivity() {
 
         // On Click / Remote Enter: Launch Player with Category Playlist
         card.setOnClickListener {
-            PlayerActivity.launch(this, categoryList, index)
+            if (parentalManager.isTimeUp()) {
+                showTimeUpDialog()
+            } else {
+                PlayerActivity.launch(this, categoryList, index)
+            }
+        }
+
+        // On Long Click / Long Press OK on TV Remote: Hide video
+        card.setOnLongClickListener {
+            showParentalGateForHiding(video)
+            true
         }
 
         return card
     }
 
-    private fun updateSpotlight(video: VideoItem, categoryList: List<VideoItem>) {
-        highlightedVideo = video
-        highlightedCategoryVideos = categoryList
-        heroTitle.text = video.title
-        heroChannel.text = if (video.badge.isNotBlank()) {
-            getString(R.string.video_meta_badge, video.channel, video.duration, video.badge)
-        } else {
-            getString(R.string.video_meta, video.channel, video.duration)
+    private fun scheduleVisibleThumbnailCheck() {
+        timerUpdateHandler.removeCallbacks(scrollCheckRunnable)
+        timerUpdateHandler.postDelayed(scrollCheckRunnable, 120)
+    }
+
+    private fun loadVisibleThumbnails() {
+        if (isFinishing || isDestroyed || pendingThumbnailViews.isEmpty()) return
+
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
+        val preloadX = screenW / 2
+        val preloadY = screenH / 2
+        val location = IntArray(2)
+
+        val iterator = pendingThumbnailViews.iterator()
+        while (iterator.hasNext()) {
+            val (imageView, url) = iterator.next()
+            if (imageView.tag != url || !imageView.isAttachedToWindow) {
+                continue
+            }
+            val cached = thumbnailCache.get(url)
+            if (cached != null) {
+                imageView.setImageBitmap(cached)
+                iterator.remove()
+                continue
+            }
+            imageView.getLocationOnScreen(location)
+            val x = location[0]
+            val y = location[1]
+            val isNearViewport = x + imageView.width >= -preloadX && x <= screenW + preloadX &&
+                y + imageView.height >= -preloadY && y <= screenH + preloadY
+            if (isNearViewport) {
+                loadThumbnailAsync(imageView, url)
+            }
         }
-        heroDescription.text = video.description.ifBlank { getString(R.string.hero_default_desc) }
     }
 
     private fun loadThumbnailAsync(imageView: ImageView, url: String) {
-        lifecycleScope.launch(Dispatchers.IO) {
+        if (url.isBlank()) return
+        val cached = thumbnailCache.get(url)
+        if (cached != null) {
+            if (imageView.tag == url) {
+                imageView.setImageBitmap(cached)
+            }
+            pendingThumbnailViews.removeAll { it.first === imageView }
+            return
+        }
+
+        // Prevent duplicate concurrent requests for the same URL;
+        // other cards sharing this URL remain in pendingThumbnailViews and get updated on completion.
+        synchronized(requestedThumbnailUrls) {
+            if (!requestedThumbnailUrls.add(url)) return
+        }
+
+        thumbnailScope.launch {
+            var conn: HttpURLConnection? = null
             try {
-                val stream = URL(url).openStream()
-                val bitmap = android.graphics.BitmapFactory.decodeStream(stream)
-                stream.close()
-                withContext(Dispatchers.Main) {
-                    imageView.setImageBitmap(bitmap)
+                thumbnailSemaphore.withPermit {
+                    if (isFinishing || isDestroyed) return@withPermit
+
+                    // Re-check cache in case another call finished while waiting
+                    val alreadyCached = thumbnailCache.get(url)
+                    if (alreadyCached != null) {
+                        withContext(Dispatchers.Main) {
+                            if (!isFinishing && !isDestroyed) {
+                                updateOtherCardsWithUrl(url, alreadyCached)
+                            }
+                        }
+                        return@withPermit
+                    }
+
+                    conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 5000
+                        readTimeout = 5000
+                    }
+                    val bytes = conn!!.inputStream.use { it.readBytes() }
+
+                    val options = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+
+                    options.inSampleSize = calculateInSampleSize(options, 360, 200)
+                    options.inPreferredConfig = Bitmap.Config.RGB_565
+                    options.inJustDecodeBounds = false
+
+                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                    if (bitmap != null) {
+                        thumbnailCache.put(url, bitmap)
+                        withContext(Dispatchers.Main) {
+                            if (!isFinishing && !isDestroyed) {
+                                if (imageView.tag == url) {
+                                    imageView.setImageBitmap(bitmap)
+                                }
+                                updateOtherCardsWithUrl(url, bitmap)
+                            }
+                        }
+                    }
                 }
             } catch (_: Exception) {
                 // Fallback to placeholder color
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Exception) {}
+                synchronized(requestedThumbnailUrls) {
+                    requestedThumbnailUrls.remove(url)
+                }
             }
         }
+    }
+
+    private fun updateOtherCardsWithUrl(url: String, bitmap: Bitmap) {
+        val iterator = pendingThumbnailViews.iterator()
+        while (iterator.hasNext()) {
+            val (view, viewUrl) = iterator.next()
+            if (viewUrl == url) {
+                if (view.tag == url && view.isAttachedToWindow) {
+                    view.setImageBitmap(bitmap)
+                }
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun calculateInSampleSize(options: android.graphics.BitmapFactory.Options, reqWidth: Int, reqHeight: Int): Int {
+        val (height: Int, width: Int) = options.run { outHeight to outWidth }
+        var inSampleSize = 1
+        if (height > reqHeight || width > reqWidth) {
+            val halfHeight: Int = height / 2
+            val halfWidth: Int = width / 2
+            while (halfHeight / inSampleSize >= reqHeight && halfWidth / inSampleSize >= reqWidth) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize
     }
 
     private fun showParentalGateDialog() {
@@ -512,21 +728,94 @@ class MainActivity : AppCompatActivity() {
             hint = "?"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
+            requestFocus()
         }
 
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(getString(R.string.parental_gate_title))
             .setMessage(getString(R.string.parental_gate_msg, num1, num2))
             .setView(input)
             .setPositiveButton(getString(R.string.confirm)) { _, _ ->
                 val entered = input.text.toString().trim()
                 if (entered == answer.toString()) {
-                    showParentalSettings()
+                    showParentalSettingsMenu()
                 } else {
                     Toast.makeText(this, getString(R.string.toast_wrong_answer), Toast.LENGTH_SHORT).show()
                 }
             }
             .setNegativeButton(getString(R.string.cancel), null)
+            .create()
+
+        dialog.setOnShowListener {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            imm.showSoftInput(input, 0)
+        }
+        dialog.show()
+    }
+
+    private fun showParentalSettingsMenu() {
+        val options = arrayOf(
+            getString(R.string.parental_option_timer),
+            getString(R.string.parental_option_hidden)
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.parental_settings_title))
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showWatchTimerDialog()
+                    1 -> showParentalSettings()
+                }
+            }
+            .setNegativeButton(getString(R.string.close), null)
+            .show()
+    }
+
+    private fun showWatchTimerDialog() {
+        val limitMins = parentalManager.getWatchTimeLimitMins()
+        val remainingMillis = parentalManager.getRemainingTimeMillis()
+        val remainingMins = ((remainingMillis + 59999) / (1000 * 60)).toInt()
+
+        val statusText = when {
+            limitMins <= 0 -> getString(R.string.timer_status_unlimited)
+            parentalManager.isTimeUp() -> getString(R.string.timer_status_time_up)
+            else -> getString(R.string.timer_status_active, remainingMins)
+        }
+
+        val timerOptions = arrayOf(
+            getString(R.string.timer_option_off),
+            getString(R.string.timer_option_15),
+            getString(R.string.timer_option_30),
+            getString(R.string.timer_option_45),
+            getString(R.string.timer_option_60)
+        )
+        val minutesValues = intArrayOf(0, 15, 30, 45, 60)
+
+        AlertDialog.Builder(this)
+            .setTitle("${getString(R.string.timer_setting_title)}\n($statusText)")
+            .setItems(timerOptions) { _, which ->
+                val chosenMins = minutesValues[which]
+                parentalManager.setWatchTimeLimit(chosenMins)
+                updateTimerDisplay()
+                val msg = if (chosenMins > 0) {
+                    getString(R.string.timer_status_active, chosenMins)
+                } else {
+                    getString(R.string.timer_status_unlimited)
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+            .setNegativeButton(getString(R.string.close), null)
+            .show()
+    }
+
+    private fun showTimeUpDialog() {
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.time_up_title))
+            .setMessage(getString(R.string.time_up_msg))
+            .setPositiveButton(getString(R.string.parental_control)) { _, _ ->
+                showParentalGateDialog()
+            }
+            .setNegativeButton(getString(R.string.close), null)
             .show()
     }
 
@@ -540,9 +829,10 @@ class MainActivity : AppCompatActivity() {
             hint = "?"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
+            requestFocus()
         }
 
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(getString(R.string.parental_gate_hide_title))
             .setMessage(getString(R.string.parental_gate_hide_msg, num1, num2))
             .setView(input)
@@ -558,12 +848,38 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton(getString(R.string.cancel), null)
+            .create()
+
+        dialog.setOnShowListener {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            imm.showSoftInput(input, 0)
+        }
+        dialog.show()
+    }
+
+    private fun showAboutDialog() {
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.about_title))
+            .setMessage(getString(R.string.about_content))
+            .setPositiveButton(getString(R.string.confirm), null)
+            .setNeutralButton("✉️ Send Email") { _, _ ->
+                val intent = Intent(Intent.ACTION_SENDTO).apply {
+                    data = "mailto:mah.ismaail@gmail.com".toUri()
+                    putExtra(Intent.EXTRA_SUBJECT, "GreenKidTV - Video Request / Feedback")
+                }
+                try {
+                    startActivity(Intent.createChooser(intent, getString(R.string.email_intent_chooser)))
+                } catch (_: Exception) {
+                    Toast.makeText(this, "mah.ismaail@gmail.com", Toast.LENGTH_LONG).show()
+                }
+            }
             .show()
     }
 
     private fun showParentalSettings() {
         lifecycleScope.launch {
             val result = repository.getUnfilteredFeed()
+            if (isFinishing || isDestroyed) return@launch
             val unfilteredFeed = result.getOrNull()
             if (unfilteredFeed == null || unfilteredFeed.categories.isEmpty()) {
                 Toast.makeText(this@MainActivity, "تعذر تحميل قائمة الفيديوهات", Toast.LENGTH_SHORT).show()
@@ -607,12 +923,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun createRoundedDrawable(bgColor: String, borderColor: String): GradientDrawable {
+    private fun createRoundedDrawable(): GradientDrawable {
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = 16f
-            setColor(bgColor.toColorInt())
-            setStroke(2, borderColor.toColorInt())
+            setColor("#1E293B".toColorInt())
+            setStroke(2, "#334155".toColorInt())
         }
     }
 
@@ -637,11 +953,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun createFocusableButtonDrawable(normalColor: String, focusedColor: String): android.graphics.drawable.StateListDrawable {
+    private fun createFocusableButtonDrawable(focusedColor: String): android.graphics.drawable.StateListDrawable {
         val normal = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = 12f
-            setColor(normalColor.toColorInt())
+            setColor("#1E293B".toColorInt())
         }
         val focused = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE

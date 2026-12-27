@@ -10,7 +10,9 @@ class ParentalControlManager(context: Context) {
         private const val KEY_BLOCKED_VIDEOS = "blocked_video_ids"
         private const val KEY_PARENT_PIN = "parent_pin"
         private const val KEY_APP_LANGUAGE = "app_language"
-        const val DEFAULT_FEED_URL = "https://raw.githubusercontent.com/manmah/KidsTube/main/public/sample-tv-feed.json"
+        private const val KEY_WATCH_TIME_LIMIT_MINS = "watch_time_limit_mins"
+        private const val KEY_TIMER_START_TIME_MS = "timer_start_time_ms"
+        const val DEFAULT_FEED_URL = "https://github.com/manmah/KidsTube/blob/main/android/app/src/main/assets/sample-tv-feed.json"
     }
 
     fun getBlockedVideoIds(): Set<String> {
@@ -52,5 +54,42 @@ class ParentalControlManager(context: Context) {
 
     fun isArabic(): Boolean {
         return getLanguage() == "ar"
+    }
+
+    fun setWatchTimeLimit(minutes: Int) {
+        if (minutes <= 0) {
+            prefs.edit()
+                .putInt(KEY_WATCH_TIME_LIMIT_MINS, 0)
+                .putLong(KEY_TIMER_START_TIME_MS, 0L)
+                .apply()
+        } else {
+            prefs.edit()
+                .putInt(KEY_WATCH_TIME_LIMIT_MINS, minutes)
+                .putLong(KEY_TIMER_START_TIME_MS, System.currentTimeMillis())
+                .apply()
+        }
+    }
+
+    fun getWatchTimeLimitMins(): Int {
+        return prefs.getInt(KEY_WATCH_TIME_LIMIT_MINS, 0)
+    }
+
+    fun getRemainingTimeMillis(): Long {
+        val limitMins = getWatchTimeLimitMins()
+        if (limitMins <= 0) return Long.MAX_VALUE // Unlimited
+
+        val startTime = prefs.getLong(KEY_TIMER_START_TIME_MS, 0L)
+        if (startTime <= 0L) return Long.MAX_VALUE
+
+        val elapsed = System.currentTimeMillis() - startTime
+        val limitMillis = limitMins * 60 * 1000L
+        val remaining = limitMillis - elapsed
+        return remaining.coerceAtLeast(0L)
+    }
+
+    fun isTimeUp(): Boolean {
+        val limitMins = getWatchTimeLimitMins()
+        if (limitMins <= 0) return false
+        return getRemainingTimeMillis() <= 0L
     }
 }
